@@ -7,12 +7,15 @@
 # its contents, expiring in 8 hours. Then it asks a name for the machine (Enter takes the one read from the hardware),
 # clones photo-bench (or updates the clone already there), and runs run.sh, which installs what is missing, measures and
 # posts the result. Any arguments go on to run.sh. In a clone, photo-bench/go.sh does the same.
-# Where: ~/repos/photo-bench when ~/repos exists, else ~/photo-bench. The login is never written to disk: git gets it on
-# its command line, the clone keeps the plain URL, and run.sh holds it in memory for the push at the end.
+# Where: ~/repos/photo-bench when ~/repos exists, else ~/photo-bench. The login is never written to disk: git gets it from
+# a credential helper that reads it from that one command's environment, never in a URL (git writes the URL of a clone
+# or pull into .git/logs, where a login would stay), and run.sh holds it in memory for the push at the end.
 # The same file is published as index.html of the public repo pkellner/photo-bench-start (GitHub Pages); after changing it here, copy
 # it there (README, "The starter page").
 CLIENT_ID="${PHOTO_BENCH_CLIENT_ID:-Iv23li0IwQf9aFzKCTpx}"
 REPO="pkellner/photo-bench"
+# git asks this for the login; it answers from PHOTO_BENCH_TOKEN in that one git's environment (bench.py TOKEN_HELPER)
+HELPER='!f() { test "$1" = get && echo username=x-access-token && echo "password=$PHOTO_BENCH_TOKEN"; }; f'
 
 main() {
   set -euo pipefail
@@ -74,18 +77,36 @@ main() {
   read -r -p "  Name for this machine [$name]: " label
   label=${label:-$name}
 
-  url="https://x-access-token:${T}@github.com/${REPO}.git"
+  url="https://github.com/${REPO}.git"   # never a login in it: git keeps a pull's or clone's URL in .git/logs
   export GIT_TERMINAL_PROMPT=0
   if [ -d "$DIR/.git" ]; then
     echo "== updating $DIR"
-    git -C "$DIR" -c credential.helper= pull --ff-only "$url" main
+    PHOTO_BENCH_TOKEN="$T" update_clone "$DIR" "$url"
   else
     echo "== cloning into $DIR"
-    git -c credential.helper= clone "$url" "$DIR"
+    PHOTO_BENCH_TOKEN="$T" git -c credential.helper= -c "credential.helper=$HELPER" clone "$url" "$DIR"
   fi
-  git -C "$DIR" remote set-url origin "https://github.com/${REPO}.git"   # no login in the remote
+  git -C "$DIR" remote set-url origin "$url"   # a clone made by an older go.sh may still have the login in it
 
   PHOTO_BENCH_TOKEN="$T" exec "$DIR/run.sh" --label "$label" "$@"
+}
+
+update_clone() {   # bring the clone in $1 up to main of $2, the token in PHOTO_BENCH_TOKEN
+  local dir=$1 url=$2
+  git -C "$dir" -c credential.helper= -c "credential.helper=$HELPER" fetch -q "$url" main || return 1
+  if git -C "$dir" merge-base --is-ancestor HEAD FETCH_HEAD; then
+    git -C "$dir" merge -q --ff-only FETCH_HEAD
+  elif git -C "$dir" merge-base --is-ancestor FETCH_HEAD HEAD; then
+    :   # ahead: result commits a failed post left behind; run.sh pushes them with this run's
+  elif ! git -C "$dir" merge-base HEAD FETCH_HEAD >/dev/null && [ -z "$(git -C "$dir" status --porcelain)" ] \
+       && [ -z "$(git -C "$dir" cherry FETCH_HEAD HEAD | grep '^+' || true)" ]; then
+    # no history in common: GitHub's was rewritten (it was on 2026-11-07), and every change here is already on it
+    echo "== GitHub's history was rewritten and every change here is already on it: taking GitHub's"
+    git -C "$dir" reset -q --hard FETCH_HEAD
+  else
+    echo "== $dir has work that is not on GitHub, so it is left as it is: push that work, or move the folder away and run again"
+    return 1
+  fi
 }
 
 field() { printf '%s' "$2" | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"; }   # a string from GitHub's one-line JSON
@@ -101,4 +122,4 @@ need_git() {   # git, from the machine's package manager (a Mac offers its own i
 }
 
 # the whole file is read before anything runs (curl ... | bash), and the answers come from the keyboard
-main "$@" </dev/tty
+[ -n "${PHOTO_BENCH_GO_LIB:-}" ] || main "$@" </dev/tty   # PHOTO_BENCH_GO_LIB: the functions only, for the tests
